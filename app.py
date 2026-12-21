@@ -126,15 +126,7 @@ class App(ctk.CTk):
 
         except Exception as e:
             print(f"Could not load application icon: {e}")
-        # self._icon = None
-        # try:
-        #     from tkinter import PhotoImage
-        #     icon_path = resource_path('icon.png')
-        #     if icon_path.is_file():
-        #         self._icon = PhotoImage(file=str(icon_path))
-        #         self.iconphoto(True, self._icon)
-        # except Exception:
-        #     pass  # A missing/invalid icon must not prevent startup.
+
         self.geometry('980x760')
         self.minsize(800, 650)
         self.configure(fg_color=BG)

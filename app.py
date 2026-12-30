@@ -193,7 +193,7 @@ class App(ctk.CTk):
         actions.grid_columnconfigure(0, weight=1)
         self.start = self.button(actions, 'Download images', self.begin, primary=True, height=52, font=font(15, 'bold'))
         self.start.grid(row=0, column=0, sticky='ew')
-        self.cancel = self.button(actions, 'Cancel', self.stop.set, height=52, width=90, state='disabled')
+        self.cancel = self.button(actions, 'Cancel', self.stop_now, height=52, width=90, state='disabled')
         self.cancel.grid(row=0, column=1, padx=(8, 0))
 
         # Activity
@@ -219,6 +219,8 @@ class App(ctk.CTk):
         self.log.configure(state='disabled')
         tools = ctk.CTkFrame(log, fg_color='transparent')
         tools.grid(row=4, column=0, sticky='e', padx=18, pady=(0, 14))
+        self.stop_btn = self.button(tools, 'Stop', self.stop_now, height=32, width=90, state='disabled')
+        self.stop_btn.pack(side='left', padx=(0, 8))
         self.button(tools, 'Clear log', self.clear_log, height=32, width=90).pack(side='left', padx=(0, 8))
         self.button(tools, 'Copy log', self.copy_log, height=32, width=90).pack(side='left')
         self.style_log()
@@ -439,7 +441,8 @@ class App(ctk.CTk):
                        self.width_entry, self.folder_entry, self.format_menu, self.browse,
                        self.start, self.custom_width_btn, self.clear_checkbox):
             widget.configure(state=state)
-        self.cancel.configure(state='normal' if yes else 'disabled')
+        for widget in (self.cancel, self.stop_btn):
+            widget.configure(state='normal' if yes else 'disabled')
 
     def begin(self):
         if self.running:
@@ -493,7 +496,9 @@ class App(ctk.CTk):
 
         job = dict(mode=mode, source=source, original_url=original, folder=folder, width=width,
                    fmt=self.fmt.get(), overrides=dict(self.overrides), clear=clear)
-        self.stop.clear()
+        # Fresh per run, so a stopped run can't report into the next one.
+        self.stop, self.events = threading.Event(), queue.Queue()
+        self.saved_count = 0
         self.busy(True)
         self.banner.grid_forget()
         self.progress.set(0)
@@ -505,10 +510,28 @@ class App(ctk.CTk):
         self.write((f'Run {self.run_number}   {time.strftime("%H:%M:%S")}', 'run'),
                    plain=f'\n=== Run {self.run_number} at {time.strftime("%H:%M:%S")} ===\nSource: {source}')
         self.write((short, 'dim'), plain=' ')
-        emit = lambda *event: self.events.put(event)
+        events = self.events
+        emit = lambda *event: events.put(event)
         threading.Thread(target=engine.run_job, args=(job, self.stop, emit), daemon=True).start()
 
+    def stop_now(self):
+        """Free the window at once, even if a request is still waiting on the website."""
+        if not self.running:
+            return
+        self.stop.set()
+        self.drain()  # log whatever had already finished
+        if not self.running:
+            return
+        self.events = queue.Queue()
+        self.busy(False)
+        self.status.configure(text=f'Stopped: {self.saved_count} saved')
+        self.write((f'Stopped: {self.saved_count} saved, {time.monotonic() - self.started:.0f} s', 'sum'))
+
     def poll(self):
+        self.drain()
+        self.after(100, self.poll)
+
+    def drain(self):
         try:
             while True:
                 event = self.events.get_nowait()
@@ -518,6 +541,7 @@ class App(ctk.CTk):
                     self.write(('✕  ', ('name', 'bad')), (event[1], 'name'))
                 elif event[0] == 'saved':
                     _, i, name, before, after = event
+                    self.saved_count += 1
                     size = f'{before[0]}×{before[1]} to {after[0]}×{after[1]}'
                     self.write(('✓  ', ('name', 'ok')), (f'#{i}  {name}', 'name'), plain=f'Saved #{i} {name}  {size}')
                     self.write((size, 'dim'), plain=' ')
@@ -539,7 +563,6 @@ class App(ctk.CTk):
                         self.banner.grid(row=2, column=0, sticky='ew', padx=18, pady=(10, 0))
         except queue.Empty:
             pass
-        self.after(100, self.poll)
 
     def close(self):
         self.stop.set()

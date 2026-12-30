@@ -174,7 +174,7 @@ py -3.10 -m venv .venv
 ## Usage
 
 1. Launch ImageDownloader.
-2. Enter a webpage URL or direct image URL.
+2. Enter a webpage or image URL, or choose **Saved page** and select a `.html` / `.mhtml` file saved from your browser.
 3. Specify the default output width.
 4. Optionally configure individual image widths.
 5. Select an output format.
@@ -275,6 +275,7 @@ ImageDownloader provides two output folder modes:
 ImageDownloader/
 │
 ├── app.py
+├── engine.py
 ├── icon.png
 ├── icon.ico
 ├── make_icon.py

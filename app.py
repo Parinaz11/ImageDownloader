@@ -1,233 +1,276 @@
-import io
 import os
 import queue
-import re
-import threading
 import sys
+import threading
+import time
+import tkinter as tk
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, unquote
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
-import requests
-from bs4 import BeautifulSoup
-from PIL import Image, ImageOps
-import shutil
+
+import engine
 
 ctk.set_appearance_mode('Dark')
-BG = '#101522'
-PANEL = '#1A2233'
-BORDER = '#303B50'
-ACCENT = '#7864F4'
-MUTED = '#A3AFC4'
+BG = '#0F1420'
+PANEL = '#19202F'
+BORDER = '#323D54'
+SUBTLE = '#283248'
+HOVER = '#3A4662'
+ACCENT = '#6C57E8'
+ACCENT_HOVER = '#5A46D1'
+WARN_BG = '#33291A'
+WARN = '#F2C46D'
+MUTED = '#A8B3C9'
 WHITE = '#F4F6FC'
-MAX_BYTES = 40 * 1024 * 1024
+WEB, SAVED = 'Web address', 'Saved page'
+
+
 def resource_path(name):
     return Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent)) / name
 
 
-HEADERS = {'User-Agent': 'ImageDownloader/1.0 (image download utility)'}
+FONTS = {}
 
 
-def valid_url(url):
-    p = urlparse(url)
-    return p.scheme in ('http', 'https') and bool(p.netloc)
-
-
-def read_response(session, url, limit, stop):
-    with session.get(url, stream=True, timeout=(10, 25), headers=HEADERS) as r:
-        r.raise_for_status()
-        if int(r.headers.get('Content-Length', '0') or 0) > limit:
-            raise ValueError('File exceeds size limit')
-        data = bytearray()
-        for chunk in r.iter_content(65536):
-            if stop.is_set():
-                raise InterruptedError('Cancelled')
-            data.extend(chunk)
-            if len(data) > limit:
-                raise ValueError('File exceeds size limit')
-        return bytes(data), r.url, r.headers.get('Content-Type', '').lower()
-
-
-def candidates(data, base):
-    soup = BeautifulSoup(data, 'html.parser')
-    tag = soup.find('base', href=True)
-    if tag:
-        base = urljoin(base, tag['href'])
-    found = []
-    for tag in soup.find_all(['img', 'source']):
-        # Prefer lazy-loading attributes over placeholder src values.
-        values = []
-        for attr in ('data-src', 'data-original', 'data-lazy-src'):
-            if tag.get(attr):
-                values.append(tag[attr])
-        srcset = tag.get('data-srcset') or tag.get('srcset')
-        if srcset:
-            options = []
-            for part in srcset.split(','):
-                bits = part.strip().split()
-                if bits:
-                    score = 1.0
-                    if len(bits) > 1:
-                        try:
-                            score = float(bits[1].rstrip('wx'))
-                        except ValueError:
-                            pass
-                    options.append((score, bits[0]))
-            if options:
-                values.insert(0, max(options, key=lambda x: x[0])[1])
-        if not values and tag.name == 'img' and tag.get('src'):
-            values.append(tag['src'])
-        if values:
-            url = urljoin(base, values[0].strip())
-            if valid_url(url) and url not in found:
-                found.append(url)
-    return found
-
-
-def save_image(data, url, folder, width, fmt, index):
-    with Image.open(io.BytesIO(data)) as original:
-        image = ImageOps.exif_transpose(original)
-        w, h = image.size
-        height = max(1, round(h * width / w))
-        if width * height > 80_000_000:
-            raise ValueError('Resized image exceeds 80 megapixels')
-        image = image.resize((width, height), Image.Resampling.LANCZOS)
-        ext = {'PNG': '.png', 'JPEG': '.jpg', 'WEBP': '.webp'}[fmt]
-        stem = Path(unquote(urlparse(url).path)).stem or f'image_{index}'
-        stem = re.sub(r'[^\w.-]+', '_', stem).strip(' ._')[:100] or f'image_{index}'
-        # Avoid Windows reserved filenames and overwriting existing files.
-        stem = 'img_' + stem
-        path = folder / (stem + ext)
-        n = 1
-        while path.exists():
-            path = folder / f'{stem}_{n}{ext}'
-            n += 1
-        if fmt == 'JPEG':
-            rgba = image.convert('RGBA')
-            bg = Image.new('RGB', image.size, 'white')
-            bg.paste(rgba, mask=rgba.getchannel('A'))
-            bg.save(path, 'JPEG', quality=95, optimize=True)
-        else:
-            image.save(path, fmt)
-        return path.name, (w, h), (width, height)
+def font(size=13, weight='normal'):
+    if (size, weight) not in FONTS:
+        FONTS[size, weight] = ctk.CTkFont(family='Segoe UI', size=size, weight=weight)
+    return FONTS[size, weight]
 
 
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title('ImageDownloader')
-        self._icon = None
         try:
             icon_path = resource_path('icon.ico')
-
             if icon_path.is_file():
                 self.iconbitmap(default=str(icon_path))
-
         except Exception as e:
             print(f"Could not load application icon: {e}")
-
-        self.geometry('980x760')
-        self.minsize(800, 650)
+        high = self.winfo_screenheight() / self._get_window_scaling()
+        self.geometry(f'1100x{int(max(600, min(690, high - 90)))}')
+        self.minsize(960, 600)
+        self.run_number = 0
+        self.full_log = []
+        self.sized = []  # (widget, height at normal size)
+        self.zoom = 1.0
+        self.resize_job = None
+        self.last_size = None
         self.configure(fg_color=BG)
         self.events = queue.Queue()
         self.stop = threading.Event()
         self.running = False
         self.overrides = {}
         self.width_dialog = None
-        self.url = ctk.StringVar()
         self.width = ctk.StringVar(value='1200')
         self.folder = ctk.StringVar(value=str(Path.home() / 'Downloads' / 'ImageDownloader'))
         self.fmt = ctk.StringVar(value='PNG')
         self.clear_folder = ctk.BooleanVar(value=False)
         self.protocol('WM_DELETE_WINDOW', self.close)
         self.build()
+        self.cover = tk.Frame(self, bg=BG)  # hides the redraw when maximizing or restoring
+        self.bind('<Return>', self.on_enter)
+        self.bind('<Configure>', self.on_resize, add='+')
+        self.after(50, self.apply_zoom)
         self.after(100, self.poll)
 
-    def label(self, parent, text, size=14, color=WHITE, weight='normal'):
-        return ctk.CTkLabel(parent, text=text, text_color=color, font=ctk.CTkFont(family='Segoe UI', size=size, weight=weight), anchor='w')
+    # ------------------------------------------------------------ widgets
 
-    def field(self, parent, variable, placeholder):
-        return ctk.CTkEntry(parent, textvariable=variable, placeholder_text=placeholder, height=42, corner_radius=9, fg_color=BG, border_color=BORDER, text_color=WHITE)
+    def label(self, parent, text, size=13, color=WHITE, weight='normal', **kw):
+        return ctk.CTkLabel(parent, text=text, text_color=color, font=font(size, weight),
+                            anchor='w', justify='left', **kw)
+
+    def field(self, parent, placeholder, variable=None):
+        # CustomTkinter hides placeholders when a textvariable is set.
+        return self.size(ctk.CTkEntry(parent, textvariable=variable, placeholder_text=placeholder, height=42,
+                                      corner_radius=8, fg_color=BG, border_color=BORDER, text_color=WHITE,
+                                      font=font()), 42)
+
+    def button(self, parent, text, command, primary=False, **kw):
+        kw.setdefault('height', 40)
+        kw.setdefault('font', font(13))
+        return self.size(ctk.CTkButton(parent, text=text, command=command, corner_radius=8,
+                                       fg_color=ACCENT if primary else SUBTLE,
+                                       hover_color=ACCENT_HOVER if primary else HOVER, **kw), kw['height'])
+
+    def size(self, widget, height):
+        self.sized.append((widget, height))
+        return widget
+
+    def card(self, parent):
+        frame = ctk.CTkFrame(parent, fg_color=PANEL, corner_radius=14)
+        frame.grid_columnconfigure(0, weight=1)
+        return frame
+
+    # ------------------------------------------------------------ layout
 
     def build(self):
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(2, weight=1)
-        header = ctk.CTkFrame(self, fg_color='transparent')
-        header.grid(row=0, column=0, sticky='ew', padx=28, pady=(22, 14))
-        self.label(header, 'ImageDownloader', 29, WHITE, 'bold').pack(anchor='w')
-        self.label(header, 'Download web images and resize them in one step.', 14, MUTED).pack(anchor='w')
-        panel = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=16, border_width=1, border_color=BORDER)
-        panel.grid(row=1, column=0, sticky='ew', padx=28, pady=(0, 14))
-        panel.grid_columnconfigure(0, weight=1)
-        self.label(panel, '01  /  Source URL', 15, WHITE, 'bold').grid(row=0, column=0, sticky='w', padx=18, pady=(14, 4))
-        self.url_entry = self.field(panel, self.url, 'https://example.com/page or image.jpg')
-        self.url_entry.grid(row=1, column=0, sticky='ew', padx=18)
-        settings = ctk.CTkFrame(panel, fg_color='transparent')
-        settings.grid(row=2, column=0, sticky='ew', padx=18, pady=(10, 0))
-        settings.grid_columnconfigure(0, weight=1)
-        settings.grid_columnconfigure(1, weight=1)
-        self.label(settings, 'Width (px)', 13, MUTED).grid(row=0, column=0, sticky='w')
-        self.label(settings, 'Output format', 13, MUTED).grid(row=0, column=1, sticky='w', padx=(12, 0))
-        self.width_entry = self.field(settings, self.width, '1200')
-        self.width_entry.grid(row=1, column=0, sticky='ew', padx=(0, 112))
-        self.custom_width_btn = ctk.CTkButton(settings, text='Per image', width=102, height=42, fg_color=BORDER, hover_color='#414F68', command=self.edit_widths)
-        self.custom_width_btn.grid(row=1, column=0, sticky='e')
-        self.format_menu = ctk.CTkOptionMenu(settings, values=['PNG', 'JPEG', 'WEBP'], variable=self.fmt, height=42, fg_color=BG, button_color=ACCENT, button_hover_color='#6250D5', dropdown_fg_color=PANEL)
-        self.format_menu.grid(row=1, column=1, sticky='ew', padx=(12, 0))
-        self.label(panel, '02  /  Save folder', 15, WHITE, 'bold').grid(row=3, column=0, sticky='w', padx=18, pady=(12, 4))
-        dest = ctk.CTkFrame(panel, fg_color='transparent')
-        dest.grid(row=4, column=0, sticky='ew', padx=18)
-        dest.grid_columnconfigure(0, weight=1)
-        self.folder_entry = self.field(dest, self.folder, 'Choose output folder')
-        self.folder_entry.grid(row=0, column=0, sticky='ew')
-        self.browse = ctk.CTkButton(dest, text='Browse', width=90, height=42, fg_color=BORDER, hover_color='#414F68', command=self.choose_folder)
-        self.browse.grid(row=0, column=1, padx=(10, 0))
-        self.open_folder_btn = ctk.CTkButton(dest, text='Open folder', width=105, height=42, fg_color=BORDER, hover_color='#414F68', command=self.open_output_folder)
-        self.open_folder_btn.grid(row=0, column=2, padx=(10, 0))
-        self.clear_checkbox = ctk.CTkCheckBox(
-            panel,
-            text="Clear output folder before downloading",
-            variable=self.clear_folder,
-            onvalue=True,
-            offvalue=False,
-            checkbox_width=20,
-            checkbox_height=20,
-            corner_radius=5,
-            border_width=2,
-            fg_color=ACCENT,
-            hover_color="#6250D5",
-            text_color=MUTED,
-            font=ctk.CTkFont(family="Segoe UI", size=13)
-        )
+        self.grid_rowconfigure(0, weight=1)
+        shell = self.shell = ctk.CTkFrame(self, fg_color='transparent')
+        shell.grid(row=0, column=0, sticky='nsew')
+        shell.grid_columnconfigure(0, weight=1, uniform='col')
+        shell.grid_columnconfigure(1, weight=1, uniform='col')
+        shell.grid_rowconfigure(1, weight=1)
 
-        self.clear_checkbox.grid(
-            row=5,
-            column=0,
-            sticky="w",
-            padx=18,
-            pady=(10, 0)
-        )
-        actions = ctk.CTkFrame(panel, fg_color='transparent')
-        actions.grid(row=6, column=0, sticky='ew', padx=18, pady=14)
+        header = ctk.CTkFrame(shell, fg_color='transparent')
+        header.grid(row=0, column=0, columnspan=2, sticky='ew', padx=24, pady=(16, 12))
+        self.label(header, 'ImageDownloader', 24, WHITE, 'bold').pack(side='left')
+        self.label(header, 'Download every image on a page, resized.', 13, MUTED).pack(side='left', padx=16, pady=(6, 0))
+
+        left = ctk.CTkFrame(shell, fg_color='transparent')
+        left.grid(row=1, column=0, sticky='nsew', padx=(24, 8), pady=(0, 20))
+        left.grid_columnconfigure(0, weight=1)
+        left.grid_rowconfigure(0, weight=2)
+        left.grid_rowconfigure(1, weight=5)
+
+        # Source
+        src = self.card(left)
+        src.grid(row=0, column=0, sticky='nsew')
+        src.grid_rowconfigure((0, 1, 2, 4), weight=1)
+        self.label(src, 'Source', 15, weight='bold').grid(row=0, column=0, sticky='w', padx=18, pady=(12, 6))
+        row = ctk.CTkFrame(src, fg_color='transparent')
+        row.grid(row=1, column=0, sticky='ew', padx=18)
+        row.grid_columnconfigure(1, weight=1)
+        self.mode = ctk.CTkSegmentedButton(row, values=[WEB, SAVED], height=42, command=self.set_mode,
+                                           selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+                                           unselected_color=BG, unselected_hover_color=HOVER,
+                                           fg_color=BG, font=font(12))
+        self.size(self.mode, 42)
+        self.mode.grid(row=0, column=0, padx=(0, 8))
+        self.url_entry = self.field(row, 'https://example.com/page or image.jpg')
+        self.file_entry = self.field(row, 'Choose a .html or .mhtml file')
+        self.pick = self.button(row, 'Browse', self.choose_file, width=80)
+        self.hint = self.label(src, '', 12, MUTED)
+        self.hint.grid(row=2, column=0, sticky='w', padx=18, pady=(6, 0))
+        self.original = ctk.CTkFrame(src, fg_color='transparent')
+        self.original.grid_columnconfigure(0, weight=1)
+        self.original_entry = self.field(self.original, 'Original page address (optional, filled in if found)')
+        self.original_entry.grid(row=0, column=0, sticky='ew')
+        ctk.CTkFrame(src, height=10, fg_color='transparent').grid(row=4, column=0)
+
+        # Output
+        out = self.card(left)
+        out.grid(row=1, column=0, sticky='nsew', pady=12)
+        out.grid_rowconfigure((0, 1, 2, 3), weight=1)
+        self.label(out, 'Output', 15, weight='bold').grid(row=0, column=0, sticky='w', padx=18, pady=(12, 4))
+        opts = ctk.CTkFrame(out, fg_color='transparent')
+        opts.grid(row=1, column=0, sticky='ew', padx=18)
+        opts.grid_columnconfigure(2, weight=1)
+        opts.grid_columnconfigure(0, weight=0)
+        self.label(opts, 'Width in pixels', 12, MUTED).grid(row=0, column=0, sticky='w')
+        self.label(opts, 'Format', 12, MUTED).grid(row=0, column=2, sticky='w', padx=(16, 0))
+        self.width_entry = self.field(opts, '1200', self.width)
+        self.width_entry.configure(width=100)
+        self.width_entry.grid(row=1, column=0, sticky='w')
+        self.custom_width_btn = self.button(opts, 'Per image', self.edit_widths, width=110)
+        self.custom_width_btn.grid(row=1, column=1, padx=(8, 0))
+        self.format_menu = ctk.CTkSegmentedButton(opts, values=['PNG', 'JPEG', 'WEBP'], variable=self.fmt, height=42,
+                                                  selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+                                                  unselected_color=BG, unselected_hover_color=HOVER, fg_color=BG, font=font(12))
+        self.size(self.format_menu, 42)
+        self.format_menu.grid(row=1, column=2, sticky='ew', padx=(16, 0))
+        dest = ctk.CTkFrame(out, fg_color='transparent')
+        dest.grid(row=2, column=0, sticky='ew', padx=18)
+        dest.grid_columnconfigure((0, 1), weight=1, uniform='dest')
+        self.label(dest, 'Save to', 12, MUTED).grid(row=0, column=0, sticky='w')
+        self.folder_entry = self.field(dest, 'Choose output folder', self.folder)
+        self.folder_entry.grid(row=1, column=0, columnspan=2, sticky='ew')
+        self.browse = self.button(dest, 'Browse', self.choose_folder, height=38)
+        self.browse.grid(row=2, column=0, sticky='ew', padx=(0, 4), pady=(8, 0))
+        self.open_folder_btn = self.button(dest, 'Open folder', self.open_output_folder, height=38)
+        self.open_folder_btn.grid(row=2, column=1, sticky='ew', padx=(4, 0), pady=(8, 0))
+        self.clear_checkbox = ctk.CTkCheckBox(
+            out, text='Empty this folder first (deletes its contents)', variable=self.clear_folder,
+            checkbox_width=18, checkbox_height=18, corner_radius=4, border_width=2,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=MUTED, font=font(12))
+        self.clear_checkbox.grid(row=3, column=0, sticky='w', padx=18, pady=(4, 8))
+
+        actions = ctk.CTkFrame(left, fg_color='transparent')
+        actions.grid(row=3, column=0, sticky='ew')
         actions.grid_columnconfigure(0, weight=1)
-        self.start = ctk.CTkButton(actions, text='Download & resize', height=44, fg_color=ACCENT, hover_color='#6250D5', font=ctk.CTkFont(size=15, weight='bold'), command=self.begin)
+        self.start = self.button(actions, 'Download images', self.begin, primary=True, height=52, font=font(15, 'bold'))
         self.start.grid(row=0, column=0, sticky='ew')
-        self.cancel = ctk.CTkButton(actions, text='Cancel', width=85, height=44, fg_color=BORDER, state='disabled', command=self.stop.set)
-        self.cancel.grid(row=0, column=1, padx=(10, 0))
-        log = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=16, border_width=1, border_color=BORDER)
-        log.grid(row=2, column=0, sticky='nsew', padx=28, pady=(0, 22))
-        log.grid_columnconfigure(0, weight=1)
+        self.cancel = self.button(actions, 'Cancel', self.stop.set, height=52, width=90, state='disabled')
+        self.cancel.grid(row=0, column=1, padx=(8, 0))
+
+        # Activity
+        log = self.card(shell)
+        log.grid(row=1, column=1, sticky='nsew', padx=(8, 24), pady=(0, 20))
         log.grid_rowconfigure(3, weight=1)
-        self.status = self.label(log, 'Activity  /  Ready', 15, WHITE, 'bold')
-        self.status.grid(row=0, column=0, sticky='w', padx=18, pady=(12, 5))
-        self.progress = ctk.CTkProgressBar(log, height=7, progress_color=ACCENT, fg_color=BG)
-        self.progress.grid(row=1, column=0, sticky='ew', padx=18, pady=(0, 8))
+        self.status = self.label(log, 'Ready', 15, weight='bold')
+        self.status.grid(row=0, column=0, sticky='w', padx=18, pady=(12, 6))
+        self.progress = ctk.CTkProgressBar(log, height=6, progress_color=ACCENT, fg_color=BG)
+        self.progress.grid(row=1, column=0, sticky='ew', padx=18)
         self.progress.set(0)
-        self.log = ctk.CTkTextbox(log, fg_color=BG, text_color=MUTED, corner_radius=8, font=ctk.CTkFont(family='Consolas', size=12), height=90)
-        self.log.grid(row=3, column=0, sticky='nsew', padx=18, pady=(0, 14))
-        self.log.insert('end', 'Ready. Enter a page URL or a direct image URL.\n')
+
+        self.banner = ctk.CTkFrame(log, fg_color=WARN_BG, corner_radius=8)
+        self.label(self.banner, 'This website blocked the app. Open the page in your browser, '
+                   'scroll to the bottom, press Ctrl+S, then load that file here.', 12, WARN,
+                   wraplength=320).pack(anchor='w', padx=12, pady=(10, 6))
+        self.button(self.banner, 'Use a saved page', lambda: self.switch_to(SAVED), primary=True,
+                    height=32).pack(anchor='w', padx=12, pady=(0, 10))
+
+        self.log = ctk.CTkTextbox(log, fg_color=BG, text_color=MUTED, corner_radius=8,
+                                  font=ctk.CTkFont(family='Consolas', size=12), wrap='word')
+        self.log.grid(row=3, column=0, sticky='nsew', padx=18, pady=10)
         self.log.configure(state='disabled')
+        tools = ctk.CTkFrame(log, fg_color='transparent')
+        tools.grid(row=4, column=0, sticky='e', padx=18, pady=(0, 14))
+        self.button(tools, 'Clear log', self.clear_log, height=32, width=90).pack(side='left', padx=(0, 8))
+        self.button(tools, 'Copy log', self.copy_log, height=32, width=90).pack(side='left')
+        self.style_log()
+        self.clear_log()
+        self.switch_to(WEB)
+
+    # ------------------------------------------------------------ actions
+
+    def switch_to(self, mode):
+        if not self.running:
+            self.mode.set(mode)
+            self.set_mode(mode)
+
+    def set_mode(self, mode):
+        self.banner.grid_forget()
+        if mode == WEB:
+            self.file_entry.grid_forget()
+            self.pick.grid_forget()
+            self.original.grid_forget()
+            self.url_entry.grid(row=0, column=1, columnspan=2, sticky='ew')
+            self.hint.configure(text='Paste the address of a page or of a single image.')
+        else:
+            self.url_entry.grid_forget()
+            self.file_entry.grid(row=0, column=1, sticky='ew')
+            self.pick.grid(row=0, column=2, padx=(8, 0))
+            self.original.grid(row=3, column=0, sticky='ew', padx=18, pady=(6, 0))
+            self.hint.configure(text='In your browser: scroll to the bottom, then Ctrl+S, "Webpage, Complete".')
+
+    def choose_file(self):
+        path = filedialog.askopenfilename(
+            title='Choose a saved page', filetypes=[('Saved web pages', '*.html *.htm *.mhtml *.mht')])
+        if not path:
+            return
+        self.file_entry.delete(0, 'end')
+        self.file_entry.insert(0, path)
+        self.original_entry.delete(0, 'end')
+        try:
+            if not path.lower().endswith(('.mht', '.mhtml')):
+                with open(path, 'rb') as f:
+                    found = engine.saved_page_url(f.read(engine.MAX_BYTES))
+                if found:
+                    self.original_entry.insert(0, found)
+        except OSError as e:
+            messagebox.showerror('Saved page', f'Could not read the file.\n{e}')
+
+    def copy_log(self):
+        self.clipboard_clear()
+        self.clipboard_append('\n'.join(l for l in self.full_log if l != ' ').strip())
+
+    def on_enter(self, event):
+        if not self.running and event.widget.winfo_toplevel() is self:
+            self.begin()
 
     def choose_folder(self):
         path = filedialog.askdirectory(initialdir=self.folder.get() if os.path.isdir(self.folder.get()) else str(Path.home()))
@@ -242,8 +285,8 @@ class App(ctk.CTk):
         try:
             folder = Path(raw).expanduser()
             folder.mkdir(parents=True, exist_ok=True)
-            os.startfile(str(folder.resolve()))
-        except (OSError, ValueError) as exc:
+            engine.open_folder(folder)
+        except (OSError, ValueError, AttributeError) as exc:
             messagebox.showerror('Output folder', f'Could not open folder.\n{exc}')
 
     def edit_widths(self):
@@ -313,160 +356,187 @@ class App(ctk.CTk):
         ctk.CTkButton(buttons, text='+ Add image', fg_color=BORDER, command=lambda: add_row()).grid(row=0, column=0, sticky='w')
         ctk.CTkButton(buttons, text='Save', fg_color=ACCENT, command=save).grid(row=0, column=1)
 
-    def write(self, msg):
+    def write(self, *parts, plain=None):
+        """Add one log line made of (text, tags) pieces."""
+        follow = self.log.yview()[1] > 0.98  # don't yank the view while reading back
         self.log.configure(state='normal')
-        self.log.insert('end', msg + '\n')
-        self.log.see('end')
+        if self.empty_log:
+            self.log.delete('1.0', 'end')
+            self.empty_log = False
+        for text, tags in parts:
+            self.log._textbox.insert('end', text, tags)
+        self.log._textbox.insert('end', '\n', parts[-1][1] if parts[-1][1] == 'run' else ())
+        if follow:
+            self.log.see('end')
         self.log.configure(state='disabled')
+        self.full_log.append(plain or ''.join(t for t, _ in parts))
+
+    def clear_log(self):
+        self.log.configure(state='normal')
+        self.log.delete('1.0', 'end')
+        self.log._textbox.insert('end', 'Nothing yet. Each download appears here as its own numbered run.', 'dim')
+        self.log.configure(state='disabled')
+        self.full_log, self.empty_log = [], True
+
+    def style_log(self):
+        text = self.log._textbox  # fonts per tag need the underlying Tk widget
+        px = lambda n: -round(n * self.zoom * self._get_window_scaling())
+        text.tag_configure('run', font=('Segoe UI', px(14), 'bold'), foreground=WHITE, background=SUBTLE,
+                           spacing1=8, spacing3=8, lmargin1=8)
+        text.tag_configure('dim', font=('Segoe UI', px(12)), foreground=MUTED, lmargin1=30, lmargin2=30, spacing3=4)
+        text.tag_configure('name', font=('Segoe UI', px(13)), foreground=WHITE, lmargin2=30, spacing1=6)
+        text.tag_configure('ok', foreground='#6FD6A0')
+        text.tag_configure('bad', foreground='#FF8F8F')
+        text.tag_configure('sum', font=('Segoe UI', px(13), 'bold'), spacing1=10, spacing3=18, lmargin1=8)
+        self.log.configure(font=ctk.CTkFont(family='Consolas', size=round(12 * self.zoom)))
+
+    def on_resize(self, event=None):
+        if event is None or event.widget is not self:
+            return
+        size = (event.width, event.height)
+        if size == self.last_size:  # the window only moved
+            return
+        # A large instant change means maximize, restore or snap, not dragging.
+        if self.last_size and max(abs(a - b) for a, b in zip(size, self.last_size)) > 150:
+            self.cover.place(x=0, y=0, relwidth=1, relheight=1)
+            self.cover.lift()
+        self.last_size = size
+        if self.resize_job:
+            self.after_cancel(self.resize_job)
+        self.resize_job = self.after(80, self.settle)
+
+    def settle(self):
+        self.apply_zoom()
+        if self.cover.winfo_ismapped():
+            self.update_idletasks()  # finish drawing underneath first
+            self.resize_job = self.after(120, self.cover.place_forget)
+
+    def apply_zoom(self):
+        """Grow or shrink text and controls with the window."""
+        scale = self._get_window_scaling()
+        width, height = self.winfo_width() / scale, self.winfo_height() / scale
+        if width < 100:  # not drawn yet
+            self.after(50, self.apply_zoom)
+            return
+        if self.last_size is None:  # so the very first maximize is recognised
+            self.last_size = (self.winfo_width(), self.winfo_height())
+        zoom = round(max(0.86, min(1.5, width / 1100, height / 670)), 2)
+        if zoom == self.zoom:
+            return
+        self.zoom = zoom
+        for (size, _), shared in FONTS.items():
+            shared.configure(size=round(size * zoom))
+        for widget, base in self.sized:
+            widget.configure(height=round(base * zoom))
+        self.width_entry.configure(width=round(100 * zoom))
+        self.clear_checkbox.configure(checkbox_width=round(18 * zoom), checkbox_height=round(18 * zoom))
+        self.style_log()
 
     def busy(self, yes):
         self.running = yes
         state = 'disabled' if yes else 'normal'
-        for widget in (
-            self.url_entry,
-            self.width_entry,
-            self.folder_entry,
-            self.format_menu,
-            self.browse,
-            self.start,
-            self.custom_width_btn,
-            self.clear_checkbox
-        ):
-        # for widget in (self.url_entry, self.width_entry, self.folder_entry, self.format_menu, self.browse, self.start, self.custom_width_btn):
+        for widget in (self.mode, self.url_entry, self.file_entry, self.pick, self.original_entry,
+                       self.width_entry, self.folder_entry, self.format_menu, self.browse,
+                       self.start, self.custom_width_btn, self.clear_checkbox):
             widget.configure(state=state)
         self.cancel.configure(state='normal' if yes else 'disabled')
 
     def begin(self):
-        url = self.url.get().strip()
-        if not valid_url(url):
-            messagebox.showerror('Invalid URL', 'Enter a full http:// or https:// URL.')
+        if self.running:
             return
+        mode = 'file' if self.mode.get() == SAVED else 'web'
+        original = ''
+        if mode == 'web':
+            source = self.url_entry.get().strip()
+            if source and '://' not in source:
+                source = 'https://' + source
+            if not engine.valid_url(source):
+                messagebox.showerror('Web address', 'Enter a web address such as https://example.com.')
+                return
+        else:
+            source = self.file_entry.get().strip().strip('"')
+            original = self.original_entry.get().strip()
+            if not Path(source).is_file():
+                messagebox.showerror('Saved page', 'Choose a saved .html or .mhtml file.')
+                return
+            if original and not engine.valid_url(original):
+                messagebox.showerror('Original address', 'Use a full https:// address, or leave it empty.')
+                return
         try:
             width = int(self.width.get())
             if not 1 <= width <= 10000:
                 raise ValueError()
         except ValueError:
-            messagebox.showerror('Invalid width', 'Enter a width between 1 and 10000 pixels.')
+            messagebox.showerror('Width', 'Enter a width between 1 and 10000 pixels.')
             return
         if not self.folder.get().strip():
             messagebox.showerror('Save folder', 'Choose an output folder.')
             return
-        folder = Path(self.folder.get().strip()).expanduser()
         try:
+            folder = Path(self.folder.get().strip()).expanduser()
             folder.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
+            folder = folder.resolve()
+            clear = self.clear_folder.get()
+            if clear:
+                reason = engine.unsafe_to_clear(folder, source if mode == 'file' else None)
+                if reason:
+                    messagebox.showerror('Choose a dedicated folder', reason)
+                    return
+                if not messagebox.askyesno(
+                        'Empty the output folder?',
+                        f'All files and subfolders in:\n\n{folder}\n\nwill be permanently deleted '
+                        'once the first new image is ready.', icon='warning'):
+                    return
+        except (OSError, ValueError, RuntimeError) as e:
             messagebox.showerror('Save folder', str(e))
             return
-        if self.clear_folder.get():
-            confirmed = messagebox.askyesno(
-                "Confirm folder cleanup",
-                f"All files and subfolders inside:\n\n"
-                f"{folder.resolve()}\n\n"
-                "will be permanently deleted.\n\n"
-                "Do you want to continue?",
-                icon="warning"
-            )
 
-            if not confirmed:
-                return
-
-            try:
-                target = folder.resolve()
-
-                # Protect important directories.
-                protected = {
-                    Path.home().resolve(),
-                    Path.cwd().resolve(),
-                    Path(__file__).resolve().parent
-                }
-
-                if (
-                    target == Path(target.anchor)
-                    or any(target == p or target in p.parents
-                        for p in protected)
-                ):
-                    messagebox.showerror(
-                        "Unsafe folder",
-                        "Please select a dedicated output folder."
-                    )
-                    return
-
-                for item in target.iterdir():
-                    if item.is_symlink():
-                        item.unlink()
-                    elif item.is_dir():
-                        shutil.rmtree(item)
-                    else:
-                        item.unlink()
-
-                self.write("Output folder cleared.")
-
-            except OSError as e:
-                messagebox.showerror(
-                    "Cleanup failed",
-                    f"Could not clear the output folder:\n{e}"
-                )
-                return
-        
+        job = dict(mode=mode, source=source, original_url=original, folder=folder, width=width,
+                   fmt=self.fmt.get(), overrides=dict(self.overrides), clear=clear)
         self.stop.clear()
         self.busy(True)
+        self.banner.grid_forget()
         self.progress.set(0)
-        self.status.configure(text='Activity  /  Fetching source')
-        self.write('Fetching: ' + url)
-        threading.Thread(target=self.worker, args=(url, folder, width, self.fmt.get(), dict(self.overrides)), daemon=True).start()
-
-    def worker(self, url, folder, width, fmt, overrides):
+        self.status.configure(text='Reading the page...')
+        self.run_number += 1
+        self.started = time.monotonic()
+        short = Path(source).name if mode == 'file' else source
+        short = short if len(short) <= 70 else short[:67] + '...'
+        self.write((f'Run {self.run_number}   {time.strftime("%H:%M:%S")}', 'run'),
+                   plain=f'\n=== Run {self.run_number} at {time.strftime("%H:%M:%S")} ===\nSource: {source}')
+        self.write((short, 'dim'), plain=' ')
         emit = lambda *event: self.events.put(event)
-        ok = failed = 0
-        try:
-            with requests.Session() as session:
-                data, final, content_type = read_response(session, url, MAX_BYTES, self.stop)
-                direct = content_type.startswith('image/')
-                if direct:
-                    urls = [final]
-                else:
-                    urls = candidates(data, final)
-                emit('log', f'Found {len(urls)} image URL(s).')
-                for n in overrides:
-                    if n > len(urls):
-                        emit('log', f'Warning: image #{n} not found; override ignored.')
-                for i, item in enumerate(urls, 1):
-                    if self.stop.is_set():
-                        break
-                    try:
-                        content = data if direct else read_response(session, item, MAX_BYTES, self.stop)[0]
-                        name, before, after = save_image(content, item, folder, overrides.get(i, width), fmt, i)
-                        ok += 1
-                        emit('log', f'OK  {name}  {before[0]}x{before[1]} -> {after[0]}x{after[1]}')
-                    except InterruptedError:
-                        break
-                    except Exception as e:
-                        failed += 1
-                        emit('log', f'Failed: {item} ({e})')
-                    emit('progress', i / len(urls))
-        except InterruptedError:
-            pass
-        except Exception as e:
-            failed += 1
-            emit('log', f'Error: {e}')
-        finally:
-            emit('done', ok, failed, self.stop.is_set())
+        threading.Thread(target=engine.run_job, args=(job, self.stop, emit), daemon=True).start()
 
     def poll(self):
         try:
             while True:
                 event = self.events.get_nowait()
-                if event[0] == 'log':
-                    self.write(event[1])
+                if event[0] == 'note':
+                    self.write((event[1], 'dim'))
+                elif event[0] == 'error':
+                    self.write(('✕  ', ('name', 'bad')), (event[1], 'name'))
+                elif event[0] == 'saved':
+                    _, i, name, before, after = event
+                    size = f'{before[0]}×{before[1]} to {after[0]}×{after[1]}'
+                    self.write(('✓  ', ('name', 'ok')), (f'#{i}  {name}', 'name'), plain=f'Saved #{i} {name}  {size}')
+                    self.write((size, 'dim'), plain=' ')
+                elif event[0] == 'failed':
+                    _, i, label, reason = event
+                    short = label.rsplit('/', 1)[-1] or label
+                    self.write(('✕  ', ('name', 'bad')), (f'#{i}  {short}', 'name'), plain=f'Failed #{i} {label}: {reason}')
+                    self.write((reason, ('dim', 'bad')), plain=' ')
                 elif event[0] == 'progress':
                     self.progress.set(event[1])
-                    self.status.configure(text=f'Activity  /  {event[1]:.0%}')
+                    self.status.configure(text=f'Downloading, {event[1]:.0%}')
                 elif event[0] == 'done':
-                    _, ok, failed, cancelled = event
+                    _, ok, failed, cancelled, blocked = event
                     self.busy(False)
                     state = 'Cancelled' if cancelled else 'Finished'
-                    self.status.configure(text=f'Activity  /  {state} — {ok} saved, {failed} failed')
-                    self.write(f'{state}: {ok} saved, {failed} failed.')
+                    self.status.configure(text=f'{state}: {ok} saved, {failed} failed')
+                    self.write((f'{state}: {ok} saved, {failed} failed, {time.monotonic() - self.started:.0f} s', ('sum', 'bad' if failed else 'ok')))
+                    if blocked and self.mode.get() == WEB and not cancelled:
+                        self.banner.grid(row=2, column=0, sticky='ew', padx=18, pady=(10, 0))
         except queue.Empty:
             pass
         self.after(100, self.poll)
